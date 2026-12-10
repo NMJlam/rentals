@@ -123,6 +123,10 @@ fn save(db: &mut Connection, listings: &[Listing]) -> Result<usize, Box<dyn Erro
                 && d.postcode.as_deref() == Some("2135")
         })
         .collect();
+    // An empty run would mark every listing off market; treat it as a failed fetch instead.
+    if matching.is_empty() {
+        return Err(format!("0 of {} fetched listings matched; wrote nothing", listings.len()).into());
+    }
     tx.execute("INSERT INTO runs (listing_count) VALUES (?1)", [matching.len() as i64])?;
     let run_id = tx.last_insert_rowid();
     for l in &matching {
@@ -182,8 +186,9 @@ fn save(db: &mut Connection, listings: &[Listing]) -> Result<usize, Box<dyn Erro
 }
 
 /// "$750 per week" -> 750, "$3,250 pcm" -> 750. The first amount wins in a range.
+/// Any weekly word wins, so "$750 pw, 12 month lease" stays weekly.
 fn weekly_rent(display: &str) -> Option<i64> {
-    let after = &display[display.find('$')? + 1..];
+    let after = display[display.find('$')? + 1..].trim_start();
     let digits: String = after
         .chars()
         .take_while(|c| c.is_ascii_digit() || *c == ',')
@@ -191,8 +196,13 @@ fn weekly_rent(display: &str) -> Option<i64> {
         .collect();
     let amount: i64 = digits.parse().ok()?;
     let lower = display.to_lowercase();
-    if lower.contains("month") || lower.contains("pcm") {
+    let has = |words: &[&str]| words.iter().any(|w| lower.contains(w));
+    if has(&["week", "pw", "p/w", "p.w", "wk"]) {
+        Some(amount)
+    } else if has(&["month", "pcm", "p.c.m", "mth"]) {
         Some(amount * 12 / 52)
+    } else if has(&["fortnight"]) {
+        Some(amount / 2)
     } else {
         Some(amount)
     }
@@ -209,6 +219,12 @@ mod tests {
         assert_eq!(weekly_rent("From $700 - $750 per week"), Some(700));
         assert_eq!(weekly_rent("$1,050/wk"), Some(1050));
         assert_eq!(weekly_rent("$3,250 per month"), Some(750));
+        assert_eq!(weekly_rent("$3250 p.c.m."), Some(750));
+        assert_eq!(weekly_rent("$1,500 per fortnight"), Some(750));
+        assert_eq!(weekly_rent("$ 750 per week"), Some(750));
+        assert_eq!(weekly_rent("$750 per week - 12 month lease"), Some(750));
+        assert_eq!(weekly_rent("$750 pw (6 months min)"), Some(750));
+        assert_eq!(weekly_rent("$750 per week / $3,259 per month"), Some(750));
         assert_eq!(weekly_rent("Contact agent"), None);
         assert_eq!(weekly_rent("$ TBA"), None);
     }
