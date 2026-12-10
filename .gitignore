@@ -1,0 +1,4 @@
+/target
+/plan.md
+*.db
+*.db-journal
