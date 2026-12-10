@@ -23,11 +23,15 @@ databases:
               ) AS rn FROM priced
             ) WHERE rn = 1
           ),
+          -- One price per address per run, so two listings live at once don't read as cuts.
           cuts AS (
             SELECT address_id, sum(price < prev) AS price_cuts FROM (
               SELECT address_id, price, lag(price) OVER (
-                PARTITION BY address_id ORDER BY run_id, listing_id
-              ) AS prev FROM priced
+                PARTITION BY address_id ORDER BY run_id
+              ) AS prev FROM (
+                SELECT address_id, run_id, min(price) AS price FROM priced
+                GROUP BY address_id, run_id
+              )
             ) GROUP BY address_id
           ),
           live AS (
