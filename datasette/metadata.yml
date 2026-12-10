@@ -1,0 +1,100 @@
+# Datasette saved queries over rentals.db. Times are UTC.
+title: Strathfield rentals
+databases:
+  rentals:
+    queries:
+      wiggle_room:
+        title: Wiggle room
+        description: >-
+          One row per live listing. Comparables have the same car spaces (beds and baths are
+          always 2/2), live or off market, each other address once at its latest asking price.
+          The median is never widened, so read it with its n.
+        sql: |-
+          WITH latest AS (SELECT max(id) AS id FROM runs),
+          priced AS (
+            SELECT s.run_id, s.price, l.id AS listing_id, l.address_id, l.carspaces
+            FROM snapshots s JOIN listings l ON l.id = s.listing_id
+            WHERE s.price IS NOT NULL
+          ),
+          address_price AS (
+            SELECT address_id, carspaces, price FROM (
+              SELECT *, row_number() OVER (
+                PARTITION BY address_id ORDER BY run_id DESC, listing_id DESC
+              ) AS rn FROM priced
+            ) WHERE rn = 1
+          ),
+          cuts AS (
+            SELECT address_id, sum(price < prev) AS price_cuts FROM (
+              SELECT address_id, price, lag(price) OVER (
+                PARTITION BY address_id ORDER BY run_id, listing_id
+              ) AS prev FROM priced
+            ) GROUP BY address_id
+          ),
+          live AS (
+            SELECT l.*, s.price, s.display_price
+            FROM listings l JOIN snapshots s ON s.listing_id = l.id
+            WHERE s.run_id = (SELECT id FROM latest)
+          ),
+          comps AS (
+            SELECT live.id AS listing_id, ap.price,
+              row_number() OVER (PARTITION BY live.id ORDER BY ap.price) AS rn,
+              count(*) OVER (PARTITION BY live.id) AS n
+            FROM live JOIN address_price ap
+              ON ap.carspaces IS live.carspaces AND ap.address_id != live.address_id
+          ),
+          median AS (
+            SELECT listing_id, avg(price) AS median, max(n) AS n FROM comps
+            WHERE rn IN ((n + 1) / 2, (n + 2) / 2)
+            GROUP BY listing_id
+          )
+          SELECT
+            a.display AS address,
+            live.carspaces AS cars,
+            live.display_price AS asking,
+            live.price,
+            median.median AS comps_median,
+            coalesce(median.n, 0) AS comps_n,
+            live.price - median.median AS gap,
+            (SELECT count(*) FROM live other
+              WHERE other.carspaces IS live.carspaces AND other.address_id != live.address_id
+            ) AS live_comps,
+            CAST(julianday('now') - julianday(coalesce(
+              live.date_listed,
+              (SELECT min(r.fetched_at) FROM snapshots s JOIN runs r ON r.id = s.run_id
+                WHERE s.listing_id = live.id)
+            )) AS INTEGER) AS days_on_market,
+            coalesce(cuts.price_cuts, 0) AS price_cuts,
+            (SELECT count(*) - 1 FROM listings l2 WHERE l2.address_id = live.address_id) AS relists,
+            live.url
+          FROM live
+          JOIN addresses a ON a.id = live.address_id
+          LEFT JOIN median ON median.listing_id = live.id
+          LEFT JOIN cuts ON cuts.address_id = live.address_id
+          ORDER BY gap DESC
+      last_successful_run:
+        title: Last successful run
+        description: >-
+          Runs at 09:00, 12:00 and 17:00 Sydney time. Over a day since the last one means the
+          fetch is broken. listing_count is the live competition.
+        sql: |-
+          SELECT id, fetched_at, listing_count,
+            round((julianday('now') - julianday(fetched_at)) * 24, 1) AS hours_ago
+          FROM runs ORDER BY id DESC LIMIT 1
+      relist_near_matches:
+        title: Relist near-matches
+        description: >-
+          Address pairs that may be one property the address key missed: same street number and
+          postcode, and the same unit or one side without a unit. To merge, run in sqlite3:
+          UPDATE listings SET address_id = <keep_id> WHERE address_id = <drop_id>
+        sql: |-
+          WITH norm AS (
+            SELECT *, replace(replace(replace(replace(lower(coalesce(unit, '')),
+              'unit', ''), 'apt', ''), ' ', ''), '/', '') AS u
+            FROM addresses
+          )
+          SELECT a.id AS keep_id, a.display AS keep_address, b.id AS drop_id, b.display AS drop_address
+          FROM norm a JOIN norm b
+            ON a.id < b.id
+            AND a.postcode IS b.postcode
+            AND a.street_number = b.street_number
+            AND (a.u = b.u OR a.u = '' OR b.u = '')
